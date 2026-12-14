@@ -1,0 +1,27 @@
+
+# Python virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Backup files
+backup/
+
+# Old benchmark results
+results/benchmark.csv
+results/benchmark_repeated_old_heuristic.csv
+
+# Temporary files
+*.log
+.DS_Store
+Thumbs.db
+
+# Local secrets
+.env
+.env.*
+!.env.example

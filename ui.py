@@ -1,0 +1,619 @@
+
+from array import array
+import math
+import time
+from dataclasses import dataclass
+
+try:
+    import pygame
+    import pygame.gfxdraw
+except ImportError as exc:
+    pygame = None
+    PYGAME_IMPORT_ERROR = exc
+else:
+    PYGAME_IMPORT_ERROR = None
+
+
+# Import cấu hình
+from config import (
+    ROWS, COLS, EMPTY, HUMAN, AI,
+    CELL_SIZE, TOP_SPACE, BOARD_MARGIN,
+    PANEL_WIDTH, WINDOW_WIDTH, WINDOW_HEIGHT, FPS,
+    APP_BG, BOARD_COLOR, BOARD_FRAME,
+    PANEL_BG, PANEL_CARD_BG,
+    TEXT_COLOR, MUTED_TEXT,
+    HUMAN_COLOR, AI_COLOR,
+    SLOT_COLOR, SLOT_RING,
+    BUTTON_BG, BUTTON_HOVER, BUTTON_ACTIVE,
+    STATUS_WIN, STATUS_DRAW,
+    OUTLINE_COLOR, SHADOW_COLOR,
+    DifficultyProfile, DIFFICULTY_PROFILES
+)
+
+# Import quản lý bàn cờ
+from board import ConnectFourGame
+
+# Import thuật toán AI
+from ai import ConnectFourAI, AIReport
+
+
+# Lớp quản lý nút giao diện
+@dataclass
+class UIButton:
+    label: str
+    action: str
+    rect: "pygame.Rect"
+
+
+# Hàm điều chỉnh màu sắc
+def clamp_channel(value: float) -> int:
+    return max(0, min(255, int(value)))
+
+
+def brighten(color: tuple[int, int, int], amount: float) -> tuple[int, int, int]:
+    return tuple(
+        clamp_channel(c + (255 - c) * amount)
+        for c in color
+    )
+
+
+def darken(color: tuple[int, int, int], amount: float) -> tuple[int, int, int]:
+    return tuple(
+        clamp_channel(c * (1 - amount))
+        for c in color
+    )
+
+
+class ConnectFourUI:
+    def __init__(self, headless: bool = False) -> None:
+        if pygame is None:
+            raise SystemExit(
+                "Pygame is not installed. Install it with "
+                "'python -m pip install pygame-ce' and run again."
+            ) from PYGAME_IMPORT_ERROR
+
+        pygame.mixer.pre_init(22050, -16, 1, 256)
+        pygame.init()
+        pygame.font.init()
+
+        self.headless = headless
+        self.screen = (
+            pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT))
+            if headless
+            else pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+        )
+        if not headless:
+            pygame.display.set_caption("Connect Four AI")
+
+        self.clock = pygame.time.Clock()
+        self.game = ConnectFourGame()
+        self.ai = ConnectFourAI(self.game)
+        self.running = True
+        self.ai_pending = False
+        self.ai_ready_at = 0.0
+        self.difficulty_name = "Hard"
+        self.status_message = ""
+        self.human_wins = 0
+        self.ai_wins = 0
+        self.draw_count = 0
+        self.sound_enabled = False
+        self.audio_available = False
+        self.sounds: dict[str, pygame.mixer.Sound] = {}
+
+        self.board_x = BOARD_MARGIN
+        self.board_y = TOP_SPACE
+        self.panel_x = self.board_x + COLS * CELL_SIZE + BOARD_MARGIN
+        self.panel_y = BOARD_MARGIN
+
+        self.title_font = pygame.font.SysFont("Segoe UI", 34, bold=True)
+        self.section_font = pygame.font.SysFont("Segoe UI", 20, bold=True)
+        self.text_font = pygame.font.SysFont("Segoe UI", 18)
+        self.small_font = pygame.font.SysFont("Segoe UI", 14)
+        self.button_font = pygame.font.SysFont("Segoe UI", 18, bold=True)
+        self.status_font = pygame.font.SysFont("Segoe UI", 26, bold=True)
+
+        self.setup_audio()
+        self.buttons = self.create_buttons()
+        self.sync_status()
+
+    def create_buttons(self) -> list[UIButton]:
+        return [
+            UIButton(
+                "toggle_sound",
+                "toggle_sound",
+                pygame.Rect(self.panel_x + 24, self.panel_y + 72, 272, 42),
+            ),
+            UIButton(
+                "New Match",
+                "new_game",
+                pygame.Rect(self.panel_x + 24, self.panel_y + 126, 272, 42),
+            ),
+            UIButton(
+                "Easy",
+                "difficulty:Easy",
+                pygame.Rect(self.panel_x + 24, self.panel_y + 202, 84, 40),
+            ),
+            UIButton(
+                "Medium",
+                "difficulty:Medium",
+                pygame.Rect(self.panel_x + 118, self.panel_y + 202, 84, 40),
+            ),
+            UIButton(
+                "Hard",
+                "difficulty:Hard",
+                pygame.Rect(self.panel_x + 212, self.panel_y + 202, 84, 40),
+            ),
+        ]
+
+    def get_profile(self) -> DifficultyProfile:
+        return DIFFICULTY_PROFILES[self.difficulty_name]
+
+    def setup_audio(self) -> None:
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(22050, -16, 1, 256)
+            self.sounds = self.build_sounds()
+            self.audio_available = True
+            self.sound_enabled = True
+        except pygame.error:
+            self.sounds = {}
+            self.audio_available = False
+            self.sound_enabled = False
+
+    def build_sounds(self) -> dict[str, pygame.mixer.Sound]:
+        sample_rate = pygame.mixer.get_init()[0]
+
+        def tone_samples(frequency: int, duration: float, volume: float) -> array:
+            count = int(sample_rate * duration)
+            data = array("h")
+            attack = max(1, int(sample_rate * 0.004))
+            release = max(1, int(sample_rate * 0.03))
+            for index in range(count):
+                t = index / sample_rate
+                wave = math.sin(2 * math.pi * frequency * t)
+                fade_in = min(1.0, index / attack)
+                fade_out = min(1.0, (count - index) / release)
+                envelope = min(fade_in, fade_out)
+                data.append(int(32767 * volume * envelope * wave))
+            return data
+
+        def silence_samples(duration: float) -> array:
+            return array("h", [0]) * int(sample_rate * duration)
+
+        def pattern_sound(pattern: list[tuple[int, float, float]]) -> pygame.mixer.Sound:
+            data = array("h")
+            for frequency, duration, volume in pattern:
+                if frequency == 0:
+                    data.extend(silence_samples(duration))
+                else:
+                    data.extend(tone_samples(frequency, duration, volume))
+            return pygame.mixer.Sound(buffer=data.tobytes())
+
+        return {
+            "move": pattern_sound([(540, 0.05, 0.12)]),
+            "win": pattern_sound([(523, 0.08, 0.13), (659, 0.08, 0.14), (784, 0.12, 0.15)]),
+            "lose": pattern_sound([(392, 0.10, 0.12), (311, 0.14, 0.12)]),
+            "draw": pattern_sound([(440, 0.06, 0.11), (0, 0.03, 0.0), (440, 0.09, 0.11)]),
+        }
+
+    def play_sound(self, name: str) -> None:
+        if not self.sound_enabled or not self.audio_available:
+            return
+        sound = self.sounds.get(name)
+        if sound is not None:
+            sound.play()
+
+    def get_button_label(self, button: UIButton) -> str:
+        if button.action == "toggle_sound":
+            if not self.audio_available:
+                return "Sound Unavailable"
+            return "Sound: On" if self.sound_enabled else "Sound: Off"
+        return button.label
+
+    def sync_status(self) -> None:
+        if self.game.game_over:
+            if self.game.winner == HUMAN:
+                self.status_message = "You Win"
+            elif self.game.winner == AI:
+                self.status_message = "AI Wins"
+            else:
+                self.status_message = "Draw"
+            return
+
+        if self.ai_pending or self.game.current_player == AI:
+            self.status_message = "AI Turn"
+        else:
+            self.status_message = "Your Turn"
+
+    def get_status_color(self) -> tuple[int, int, int]:
+        if self.status_message == "You Win":
+            return STATUS_WIN
+        if self.status_message == "AI Wins":
+            return darken(AI_COLOR, 0.15)
+        if self.status_message == "Draw":
+            return STATUS_DRAW
+        if self.status_message == "AI Turn":
+            return darken(AI_COLOR, 0.10)
+        return darken(HUMAN_COLOR, 0.12)
+
+    def set_difficulty(self, name: str) -> None:
+        self.difficulty_name = name
+
+    def new_game(self) -> None:
+        self.game.reset()
+        self.ai_pending = False
+        self.ai_ready_at = 0.0
+        self.sync_status()
+
+    def finish_game(self, winner: int, sound_name: str) -> None:
+        self.game.game_over = True
+        self.game.winner = winner
+        self.ai_pending = False
+
+        if winner == HUMAN:
+            self.human_wins += 1
+        elif winner == AI:
+            self.ai_wins += 1
+        else:
+            self.draw_count += 1
+
+        self.sync_status()
+        self.play_sound(sound_name)
+
+    def play_move(self, piece: int, col: int, _report: AIReport | None = None) -> None:
+        row = self.game.drop_piece(col, piece)
+        if row is None:
+            return
+
+        if self.game.check_winner(piece):
+            self.finish_game(piece, "win" if piece == HUMAN else "lose")
+            return
+
+        if self.game.board_full():
+            self.finish_game(EMPTY, "draw")
+            return
+
+        self.play_sound("move")
+        self.game.current_player = AI if piece == HUMAN else HUMAN
+        if self.game.current_player == AI:
+            self.ai_pending = True
+            self.ai_ready_at = time.perf_counter() + 0.18
+
+        self.sync_status()
+
+    def play_ai_turn(self) -> None:
+        if self.game.game_over or self.game.current_player != AI:
+            self.ai_pending = False
+            self.sync_status()
+            return
+
+        chosen_col, report = self.ai.choose_move(self.game.board, self.get_profile())
+        self.ai_pending = False
+
+        if chosen_col is None:
+            self.finish_game(EMPTY, "draw")
+            return
+
+        self.play_move(AI, chosen_col, report)
+
+    def handle_button(self, action: str) -> None:
+        if action == "new_game":
+            self.new_game()
+            return
+        if action == "toggle_sound":
+            if self.audio_available:
+                self.sound_enabled = not self.sound_enabled
+            return
+        if action.startswith("difficulty:"):
+            self.set_difficulty(action.split(":", 1)[1])
+
+    def handle_mouse_click(self, pos: tuple[int, int]) -> None:
+        for button in self.buttons:
+            if button.rect.collidepoint(pos):
+                self.handle_button(button.action)
+                return
+
+        if self.ai_pending or self.game.game_over or self.game.current_player != HUMAN:
+            return
+
+        col = self.get_clicked_column(pos)
+        if col is None:
+            return
+
+        if not self.game.is_valid_move(col):
+            return
+
+        self.play_move(HUMAN, col)
+
+    def handle_keydown(self, key: int) -> None:
+        if key == pygame.K_n:
+            self.new_game()
+        elif key == pygame.K_1:
+            self.set_difficulty("Easy")
+        elif key == pygame.K_2:
+            self.set_difficulty("Medium")
+        elif key == pygame.K_3:
+            self.set_difficulty("Hard")
+
+    def get_clicked_column(self, pos: tuple[int, int]) -> int | None:
+        x, y = pos
+        board_width = COLS * CELL_SIZE
+        board_height = ROWS * CELL_SIZE
+
+        inside_x = self.board_x <= x < self.board_x + board_width
+        inside_y = self.board_y <= y < self.board_y + board_height
+        if not (inside_x and inside_y):
+            return None
+
+        return (x - self.board_x) // CELL_SIZE
+
+    def draw(self) -> None:
+        mouse_pos = (0, 0) if self.headless else pygame.mouse.get_pos()
+
+        self.draw_background()
+        self.draw_header(mouse_pos)
+        self.draw_board(mouse_pos)
+        self.draw_panel(mouse_pos)
+
+    def draw_background(self) -> None:
+        self.screen.fill(APP_BG)
+
+    def draw_header(self, mouse_pos: tuple[int, int]) -> None:
+        title = self.title_font.render("Connect Four", True, TEXT_COLOR)
+        subtitle = self.small_font.render(
+            "Choose a column and try to connect four before the AI.",
+            True,
+            MUTED_TEXT,
+        )
+        self.screen.blit(title, (BOARD_MARGIN, 18))
+        self.screen.blit(subtitle, (BOARD_MARGIN + 2, 56))
+
+    def draw_board(self, mouse_pos: tuple[int, int]) -> None:
+        board_rect = pygame.Rect(
+            self.board_x,
+            self.board_y,
+            COLS * CELL_SIZE,
+            ROWS * CELL_SIZE,
+        )
+        board_panel = board_rect.inflate(34, 34)
+        pygame.draw.rect(self.screen, PANEL_BG, board_panel, border_radius=20)
+        pygame.draw.rect(self.screen, OUTLINE_COLOR, board_panel, width=1, border_radius=20)
+
+        frame_rect = board_rect.inflate(10, 10)
+        pygame.draw.rect(self.screen, BOARD_FRAME, frame_rect, border_radius=18)
+        pygame.draw.rect(self.screen, BOARD_COLOR, board_rect, border_radius=14)
+        pygame.draw.rect(self.screen, OUTLINE_COLOR, frame_rect, width=1, border_radius=18)
+
+        hover_col = self.get_hover_column(mouse_pos)
+        if hover_col is not None:
+            highlight_rect = pygame.Rect(
+                self.board_x + hover_col * CELL_SIZE + 10,
+                self.board_y + 8,
+                CELL_SIZE - 20,
+                ROWS * CELL_SIZE - 16,
+            )
+            self.draw_alpha_rect(highlight_rect, TEXT_COLOR, 10, radius=16)
+
+        winning_cells = set()
+        if self.game.game_over and self.game.winner != EMPTY:
+            winning_cells = set(self.game.get_winning_line(self.game.winner))
+
+        for row in range(ROWS):
+            for col in range(COLS):
+                piece = self.game.board[row][col]
+                center_x = self.board_x + col * CELL_SIZE + CELL_SIZE // 2
+                center_y = self.board_y + row * CELL_SIZE + CELL_SIZE // 2
+                center = (center_x, center_y)
+                radius = CELL_SIZE // 2 - 12
+
+                if piece == EMPTY:
+                    self.draw_slot(center, radius)
+                else:
+                    color = HUMAN_COLOR if piece == HUMAN else AI_COLOR
+                    self.draw_disc(center, radius, color, (row, col) in winning_cells)
+
+    def draw_panel(self, mouse_pos: tuple[int, int]) -> None:
+        panel_rect = pygame.Rect(
+            self.panel_x,
+            self.panel_y,
+            PANEL_WIDTH,
+            WINDOW_HEIGHT - BOARD_MARGIN * 2,
+        )
+        pygame.draw.rect(self.screen, PANEL_BG, panel_rect, border_radius=20)
+        pygame.draw.rect(self.screen, OUTLINE_COLOR, panel_rect, width=1, border_radius=20)
+
+        controls_card = pygame.Rect(self.panel_x + 14, self.panel_y + 16, PANEL_WIDTH - 28, 248)
+        status_card = pygame.Rect(self.panel_x + 14, self.panel_y + 280, PANEL_WIDTH - 28, 130)
+        score_card = pygame.Rect(self.panel_x + 14, self.panel_y + 426, PANEL_WIDTH - 28, 176)
+
+        for card in (controls_card, status_card, score_card):
+            self.draw_alpha_rect(card, PANEL_CARD_BG, 255, radius=18)
+            pygame.draw.rect(self.screen, OUTLINE_COLOR, card, width=1, border_radius=18)
+
+        self.blit_text("Controls", self.section_font, TEXT_COLOR, controls_card.x + 16, controls_card.y + 14)
+
+        for button in self.buttons:
+            active = button.action == f"difficulty:{self.difficulty_name}"
+            if button.action == "toggle_sound":
+                active = self.sound_enabled
+            self.draw_button(button, mouse_pos, active)
+        self.blit_text("Difficulty", self.small_font, MUTED_TEXT, controls_card.x + 16, controls_card.y + 162)
+
+        self.blit_text("Status", self.section_font, TEXT_COLOR, status_card.x + 16, status_card.y + 14)
+        badge_rect = pygame.Rect(status_card.x + 18, status_card.y + 58, status_card.w - 36, 46)
+        pygame.draw.rect(self.screen, self.get_status_color(), badge_rect, border_radius=14)
+        self.blit_text_center(self.status_message, self.status_font, TEXT_COLOR, badge_rect)
+
+        self.blit_text("Scoreboard", self.section_font, TEXT_COLOR, score_card.x + 16, score_card.y + 14)
+        self.draw_score_row(score_card.x + 16, score_card.y + 56, "Wins", self.human_wins, HUMAN_COLOR)
+        self.draw_score_row(score_card.x + 16, score_card.y + 92, "Losses", self.ai_wins, AI_COLOR)
+        self.draw_score_row(score_card.x + 16, score_card.y + 128, "Draws", self.draw_count, TEXT_COLOR)
+
+    def draw_button(
+        self, button: UIButton, mouse_pos: tuple[int, int], active: bool = False
+    ) -> None:
+        hovered = button.rect.collidepoint(mouse_pos)
+        base_color = BUTTON_BG
+        if active:
+            base_color = BUTTON_ACTIVE
+        elif hovered:
+            base_color = BUTTON_HOVER
+
+        pygame.draw.rect(self.screen, base_color, button.rect, border_radius=12)
+        pygame.draw.rect(self.screen, OUTLINE_COLOR, button.rect, width=1, border_radius=12)
+
+        label_text = self.get_button_label(button)
+        label = self.button_font.render(label_text, True, TEXT_COLOR)
+        label_rect = label.get_rect(center=button.rect.center)
+        self.screen.blit(label, label_rect)
+
+    def draw_score_row(
+        self,
+        x: int,
+        y: int,
+        label: str,
+        value: int,
+        value_color: tuple[int, int, int],
+    ) -> None:
+        row_rect = pygame.Rect(x, y, PANEL_WIDTH - 60, 28)
+        self.blit_text(label, self.text_font, TEXT_COLOR, row_rect.x, row_rect.y + 3)
+        value_surface = self.section_font.render(str(value), True, value_color)
+        value_rect = value_surface.get_rect(midright=(row_rect.right, row_rect.y + 14))
+        self.screen.blit(value_surface, value_rect)
+
+        divider_y = row_rect.bottom + 8
+        pygame.draw.line(
+            self.screen,
+            OUTLINE_COLOR,
+            (row_rect.x, divider_y),
+            (row_rect.right, divider_y),
+            1,
+        )
+
+    def get_hover_column(self, mouse_pos: tuple[int, int]) -> int | None:
+        if self.game.game_over or self.ai_pending or self.game.current_player != HUMAN:
+            return None
+        return self.get_clicked_column(mouse_pos)
+
+    def draw_slot(self, center: tuple[int, int], radius: int) -> None:
+        shadow_center = (center[0], center[1] + 2)
+        self.draw_circle(shadow_center, radius, darken(SHADOW_COLOR, 0.35))
+        self.draw_circle(center, radius, SLOT_COLOR, SLOT_RING, 1)
+
+    def draw_disc(
+        self,
+        center: tuple[int, int],
+        radius: int,
+        color: tuple[int, int, int],
+        highlighted: bool = False,
+    ) -> None:
+        shadow_center = (center[0], center[1] + 3)
+        self.draw_circle(shadow_center, radius, darken(color, 0.45))
+
+        if highlighted:
+            self.draw_alpha_circle(center, radius + 5, TEXT_COLOR, 22)
+
+        self.draw_circle(center, radius, color, brighten(color, 0.08), 1)
+
+    def draw_circle(
+        self,
+        center: tuple[int, int],
+        radius: int,
+        fill_color: tuple[int, int, int],
+        outline_color: tuple[int, int, int] | None = None,
+        outline_width: int = 0,
+    ) -> None:
+        pygame.gfxdraw.filled_circle(self.screen, center[0], center[1], radius, fill_color)
+        pygame.gfxdraw.aacircle(self.screen, center[0], center[1], radius, fill_color)
+        if outline_color is not None and outline_width > 0:
+            pygame.draw.circle(self.screen, outline_color, center, radius, outline_width)
+
+    def draw_shadow(
+        self,
+        rect: "pygame.Rect",
+        radius: int,
+        offset: tuple[int, int] = (0, 12),
+        alpha: int = 70,
+        expand: int = 8,
+    ) -> None:
+        shadow_rect = rect.move(offset[0], offset[1]).inflate(expand * 2, expand * 2)
+        self.draw_alpha_rect(shadow_rect, SHADOW_COLOR, alpha, radius + expand)
+
+    def draw_alpha_rect(
+        self,
+        rect: "pygame.Rect",
+        color: tuple[int, int, int],
+        alpha: int,
+        radius: int = 0,
+    ) -> None:
+        surface = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+        pygame.draw.rect(surface, (*color, alpha), surface.get_rect(), border_radius=radius)
+        self.screen.blit(surface, rect.topleft)
+
+    def draw_alpha_circle(
+        self,
+        center: tuple[int, int],
+        radius: int,
+        color: tuple[int, int, int],
+        alpha: int,
+    ) -> None:
+        size = radius * 2
+        surface = pygame.Surface((size, size), pygame.SRCALPHA)
+        pygame.draw.circle(surface, (*color, alpha), (radius, radius), radius)
+        self.screen.blit(surface, (center[0] - radius, center[1] - radius))
+
+    def blit_text(
+        self,
+        text: str,
+        font: "pygame.font.Font",
+        color: tuple[int, int, int],
+        x: int,
+        y: int,
+    ) -> None:
+        surface = font.render(text, True, color)
+        self.screen.blit(surface, (x, y))
+
+    def blit_text_center(
+        self,
+        text: str,
+        font: "pygame.font.Font",
+        color: tuple[int, int, int],
+        rect: "pygame.Rect",
+    ) -> None:
+        surface = font.render(text, True, color)
+        surface_rect = surface.get_rect(center=rect.center)
+        self.screen.blit(surface, surface_rect)
+
+    def tick_ai(self) -> None:
+        if not self.ai_pending:
+            return
+
+        if time.perf_counter() < self.ai_ready_at:
+            return
+
+        self.draw()
+        if not self.headless:
+            pygame.display.flip()
+            pygame.event.pump()
+        self.play_ai_turn()
+
+    def run(self) -> None:
+        if self.headless:
+            self.draw()
+            return
+
+        while self.running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    self.running = False
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    self.handle_mouse_click(event.pos)
+                elif event.type == pygame.KEYDOWN:
+                    self.handle_keydown(event.key)
+
+            self.tick_ai()
+            self.draw()
+            pygame.display.flip()
+            self.clock.tick(FPS)
+
+        pygame.quit()

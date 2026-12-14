@@ -1,0 +1,7 @@
+﻿depth,repeats,minimax_nodes,alpha_beta_nodes,alpha_beta_prunes,reduction_percent,minimax_time,alpha_beta_time,speedup,same_score
+1,3,8,8,0,0.0,0.002293,0.002283,1.0,True
+2,3,57,21,6,63.16,0.017813,0.010403,1.71,True
+3,3,400,82,11,79.5,0.127743,0.034627,3.69,True
+4,3,2801,236,78,91.57,0.912217,0.141314,6.46,True
+5,3,19608,660,127,96.63,10.701056,0.554821,19.29,True
+6,3,137257,1616,506,98.82,75.646618,1.658286,45.62,True
